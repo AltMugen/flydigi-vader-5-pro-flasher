@@ -113,7 +113,10 @@ func TestAlternate3518SourceGuard(t *testing.T) {
 }
 
 func TestAlternate3518MockUpgrade(t *testing.T) {
-	before := alternate3518Fixture(t)
+	runExactLegacyMockUpgrade(t, alternate3518Fixture(t), 0x3518)
+}
+
+func runExactLegacyMockUpgrade(t *testing.T, before []byte, source uint16) {
 	p := os.Getenv("VADER5_SI_3605")
 	if p == "" {
 		t.Skip("requires stock 3605 UFW")
@@ -201,7 +204,7 @@ func TestAlternate3518MockUpgrade(t *testing.T) {
 				}, func() error { return nil })
 			}
 
-			job := flashJob{loader: blob, target: target, payload: want,
+			job := flashJob{sourceVersion: source, loader: blob, target: target, payload: want,
 				save: func(b []byte) error { saved = bytes.Clone(b); return nil },
 				confirm: func(*firmware.Image) error {
 					confirmCount++

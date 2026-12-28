@@ -45,9 +45,10 @@ func checkedRefusal(ctx context.Context, check func() error, reason error, backu
 // flashJob is one update. The inputs were verified and the exclusive backup
 // destination was reserved before entering BR23, so no file is reopened later.
 type flashJob struct {
-	loader  []byte
-	target  *firmware.Image
-	payload []byte // of the target
+	sourceVersion uint16 // reported SI bound to the verified original device
+	loader        []byte
+	target        *firmware.Image
+	payload       []byte // of the target
 
 	// reference is the stock payload that a lighting-only source is compared
 	// with. Without it only an exact factory source is accepted.
@@ -61,11 +62,10 @@ type flashJob struct {
 // retryable error is repeated, never a write.
 func (j flashJob) run(ctx context.Context, location string, access deviceAccess, retryable func(error) bool) error {
 	versionTarget := firmware.SIVersion(j.target)
-	versionSource := oppositeVersion(versionTarget)
-
-	sameStockRestore := versionTarget == 0x3605 && len(j.reference) > 0
-	if sameStockRestore {
-		versionSource = 0x3605
+	versionSource := j.sourceVersion
+	sameStockRestore := versionTarget == 0x3605 && versionSource == 0x3605 && len(j.reference) > 0
+	if !normalSourceAllowed(versionSource, versionTarget) && !sameStockRestore {
+		return errors.New("unsupported SI source/target pair")
 	}
 
 	entered := false
@@ -195,6 +195,11 @@ const physicalSHA256V3518 = "3abeed4c1de957905f9418c49b7b86050cfb49acba24ff468d8
 // checked against the one canonical factory payload.
 const physicalSHA256V3518AltMarker = "b4c3b4db69b53de1e52ddce015950606545e37a48dc3243e1b1dee07181d5297"
 
+// Verified two matching physical reads with SI 3.5.1.7 header and OEM DLL marker.
+// No canonical source UFW available; this digest binds the exact observed prefix
+// only, not future variants. SI 3.5.1.7 is not a supported target.
+const physicalSHA256V3517 = "850fc014cd0ac23f5d2c3809ddbaa24cfeadfc1cffbc931f7fada4cf0b6bbcd8"
+
 const physicalSHA256V3605 = "461c04faa6af7949373db25ffbf329e8b45143c6dad10d4cca7bdb1e0a953380"
 
 func oppositeVersion(v uint16) uint16 {
@@ -206,6 +211,10 @@ func oppositeVersion(v uint16) uint16 {
 	}
 
 	return 0
+}
+
+func normalSourceAllowed(source, target uint16) bool {
+	return oppositeVersion(target) != 0 && (source == oppositeVersion(target) || (source == 0x3517 && target == 0x3605))
 }
 
 func physicalHash(v uint16) string {
@@ -226,11 +235,17 @@ func verifiedSourceFlash(before []byte, source uint16) bool {
 
 func verifiedSourceDigest(digest string, source uint16) bool {
 	canonical := physicalHash(source)
-	return canonical != "" && (digest == canonical ||
-		(source == 0x3518 && digest == physicalSHA256V3518AltMarker))
+	return (source == 0x3517 && digest == physicalSHA256V3517) || (canonical != "" && (digest == canonical ||
+		(source == 0x3518 && digest == physicalSHA256V3518AltMarker)))
 }
 
 func validateOptionalSource(path string, source uint16) error {
+	if source == 0x3517 {
+		if path != "" {
+			return errors.New("no verified SI 3.5.1.7 source container; physical backup digest required")
+		}
+		return nil
+	}
 	if physicalHash(source) == "" {
 		return errors.New("unsupported SI source")
 	}
