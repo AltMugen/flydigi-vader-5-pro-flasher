@@ -95,7 +95,8 @@ func (j flashJob) run(ctx context.Context, location string, access deviceAccess,
 		}
 
 		// Unknown SI content still deserves a full private backup. The source
-		// digest gate is unchanged and no confirmation is offered on refusal.
+		// digest gate accepts only exact known physical payloads and no
+		// confirmation is offered on refusal.
 		if err := j.save(before); err != nil {
 			return checkedRefusal(ctx, check, fmt.Errorf("private SI backup could not be saved and verified: %w", err), false)
 		}
@@ -118,7 +119,7 @@ func (j flashJob) run(ctx context.Context, location string, access deviceAccess,
 			fmt.Println("Compatible SI 3.6.0.5 lighting-only source validated against exact factory reference; original code/layout/marker unchanged.")
 		}
 
-		fmt.Printf("Verified source SI %s (exact factory or explicitly validated lighting-only), full backup saved and read back.\n", firmware.FormatVersion(versionSource))
+		fmt.Printf("Verified source SI %s (exact factory including a known marker variant, or explicitly validated lighting-only), full backup saved and read back.\n", firmware.FormatVersion(versionSource))
 		fmt.Printf("Will program exactly %d bytes from verified SI %s; %d bytes beyond that range will not be written.\n", firmware.SIFlashSize, firmware.FormatVersion(versionTarget), physicalFlashSize-firmware.SIFlashSize)
 
 		if err := j.confirm(j.target); err != nil {
@@ -184,6 +185,16 @@ func (j flashJob) run(ctx context.Context, location string, access deviceAccess,
 // bytes are not part of this known image and are backed up/preserved unchanged.
 const physicalSHA256V3518 = "3abeed4c1de957905f9418c49b7b86050cfb49acba24ff468d83c3fce51d2bf9"
 
+// Second physical 3518 variant, observed in a repeated matching read on a
+// second-revision controller. All bytes before 0x38fe0 match the canonical
+// factory image; exactly 17 of the final 32 bytes differ. In particular the
+// six blimit-derived bytes at 0x38ff8..0x38ffd are identical. We do not infer
+// the meaning of the remaining marker bytes or allow arbitrary changes there:
+// accept only this exact digest for the live source. Keep physicalHash as the
+// canonical UFW reconstruction digest so optional source files are still
+// checked against the one canonical factory payload.
+const physicalSHA256V3518AltMarker = "b4c3b4db69b53de1e52ddce015950606545e37a48dc3243e1b1dee07181d5297"
+
 const physicalSHA256V3605 = "461c04faa6af7949373db25ffbf329e8b45143c6dad10d4cca7bdb1e0a953380"
 
 func oppositeVersion(v uint16) uint16 {
@@ -209,8 +220,14 @@ func physicalHash(v uint16) string {
 }
 
 func verifiedSourceFlash(before []byte, source uint16) bool {
-	return len(before) == physicalFlashSize && physicalHash(source) != "" &&
-		fmt.Sprintf("%x", sha256.Sum256(before[:firmware.SIFlashSize])) == physicalHash(source)
+	return len(before) == physicalFlashSize &&
+		verifiedSourceDigest(fmt.Sprintf("%x", sha256.Sum256(before[:firmware.SIFlashSize])), source)
+}
+
+func verifiedSourceDigest(digest string, source uint16) bool {
+	canonical := physicalHash(source)
+	return canonical != "" && (digest == canonical ||
+		(source == 0x3518 && digest == physicalSHA256V3518AltMarker))
 }
 
 func validateOptionalSource(path string, source uint16) error {

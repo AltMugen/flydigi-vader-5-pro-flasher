@@ -8,6 +8,9 @@ works on Windows and Linux only. Flydigi's own software can update it too.
 ## What is supported
 
 - Factory SI 3.5.1.8 to 3.6.0.5 and back, with Main 7.1.5.4 and RF 1.0.4.8.
+  The physical 3.5.1.8 source check also accepts one exact observed factory
+  marker variant; its code and layout match the reference. All other unknown
+  markers remain refused. The new variant is tested offline only.
 - Nothing else: other versions and custom SI images are refused.
 
 The first implementation, in Vader5 Control 2.2.2, was used on real controllers on
