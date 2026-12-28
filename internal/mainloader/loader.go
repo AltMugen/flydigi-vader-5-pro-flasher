@@ -3,6 +3,7 @@ package mainloader
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -81,6 +82,19 @@ func Stage(ctx context.Context, l Loader, img *firmware.Image, log io.Writer) er
 		l = &stageDiagnosticLoader{Loader: l, ctx: ctx, log: log, started: time.Now()}
 	}
 	return stage(ctx, l, img, log)
+}
+
+// StageLegacy7154Preview5 is a separately scoped experimental Windows path.
+// Only the exact published Preview 5 Main can use it. The caller has verified
+// source Main 7.1.5.4, SI 3.6.0.5 and RF 1.0.4.8 before entering the loader.
+// Other platforms or images retain the ordinary diagnostic-only path.
+func StageLegacy7154Preview5(ctx context.Context, l Loader, img *firmware.Image, log io.Writer) error {
+	const targetSHA = "335c14759d8fbdb09195fa5b933f5a0a32dff671126f956eba1cbe18f4ea8443"
+	if runtime.GOOS != "windows" || img == nil || img.Target != firmware.Main || fmt.Sprintf("%x", sha256.Sum256(img.Data)) != targetSHA || img.Digest != sha256.Sum256(img.Data) {
+		return Stage(ctx, l, img, log)
+	}
+	fmt.Fprintln(log, "Experimental Main recovery: exact 7154 source identity and Preview 5 target; at most 2 retries per packet, 32 total; guarded cursor checks; full readback unchanged.")
+	return stage(ctx, &stageDiagnosticLoader{Loader: l, ctx: ctx, log: log, started: time.Now(), allowRecovery: true}, img, log)
 }
 
 func stage(ctx context.Context, l Loader, img *firmware.Image, log io.Writer) error {

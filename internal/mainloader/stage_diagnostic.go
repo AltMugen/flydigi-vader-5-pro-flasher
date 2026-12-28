@@ -11,21 +11,27 @@ import (
 )
 
 // Windows ERROR_GEN_FAILURE (31) does not say whether the USB status stage
-// succeeded. Never resend a data report after failure: the loader may have
-// advanced its implicit cursor without the host seeing success.
+// succeeded. The ordinary diagnostic path does not resend. Experimental
+// recovery below requires proof the implicit cursor has not advanced.
 const winErrorGenFailure syscall.Errno = 31
 
 // An optional diagnostic read is attempted only with time left before the
 // existing deadline. HID API itself is synchronous; this is a readiness
 // guard, not a guarantee of how long Windows takes to complete the request.
 const diagnosticMinRemaining = 5 * time.Second
+const (
+	maxRetriesPerPacket = 2
+	maxRetriesPerStage  = 32
+)
 
 type stageDiagnosticLoader struct {
 	Loader
-	ctx          context.Context
-	log          io.Writer
-	started      time.Time
-	acknowledged int
+	ctx           context.Context
+	log           io.Writer
+	started       time.Time
+	acknowledged  int
+	allowRecovery bool
+	retries       int
 }
 
 func (l *stageDiagnosticLoader) SendFeatureReport(report []byte) error {
@@ -62,10 +68,75 @@ func (l *stageDiagnosticLoader) SendFeatureReport(report []byte) error {
 	n, probeErr := l.Loader.GetFeatureReport(position)
 	if probeErr != nil || n != len(position) {
 		fmt.Fprintf(l.log, "Main diagnostic GET_REPORT 1 unavailable: size=%d error=%v; no retry or activation.\n", n, probeErr)
-	} else {
-		// Report ID can be stale on this loader; this is diagnostic evidence
-		// only, not a verified write or permission to resume.
-		fmt.Fprintf(l.log, "Main diagnostic GET_REPORT 1: report_id=%d offset=0x%05x busy=%d reserved=%x; unverified, no retry or activation.\n", position[0], binary.LittleEndian.Uint32(position[1:5]), position[5], position[6:])
+		return err
 	}
-	return err
+	fmt.Fprintf(l.log, "Main diagnostic GET_REPORT 1: report_id=%d offset=0x%05x busy=%d reserved=%x; unverified.\n", position[0], binary.LittleEndian.Uint32(position[1:5]), position[5], position[6:])
+	if !l.allowRecovery {
+		return err
+	}
+	return l.recoverData(report, position, err)
+}
+
+// The stock Main 7154 GET1 handler copies the transfer record, not the
+// position-setting or data-reading handlers. SET2 runs after the status
+// acknowledgement and only increments the cursor on flash-write success.
+// A failed write may have partially programmed spare-slot bytes even with
+// unchanged cursor. Retrying identical bytes cannot activate the slot; a
+// successful transport retry is NOT enough without cursor and full readback.
+// Never skip an already-advanced cursor in this first diagnostic build.
+func (l *stageDiagnosticLoader) recoverData(report, position []byte, original error) error {
+	n := int(binary.LittleEndian.Uint16(report[1:3]))
+	if n < 1 || n > loaderChunk || l.acknowledged > int(^uint32(0)>>1)-n {
+		return original
+	}
+	// Preserve exact wire bytes and verify every probe independently. ID 2
+	// is intentionally the preceding SET2 ID; GET1 does not rewrite it.
+	// Requiring 2 excludes unexpected reports, including zero-filled HID
+	// buffers, or erase/seek ID when the first data transfer never arrived.
+	for perPacket := 0; perPacket < maxRetriesPerPacket; perPacket++ {
+		if l.retries >= maxRetriesPerStage || !l.canRecoverNow() || !exactDataCursor(position, l.acknowledged) {
+			fmt.Fprintln(l.log, "Main guarded recovery refused: unchanged idle data cursor or retry/deadline limits not proved; no activation.")
+			return original
+		}
+		l.retries++
+		fmt.Fprintf(l.log, "Main guarded retry %d/%d (session %d/%d) at 0x%05x: exact same report.\n", perPacket+1, maxRetriesPerPacket, l.retries, maxRetriesPerStage, l.acknowledged)
+		err := l.Loader.SendFeatureReport(report)
+		if err != nil {
+			var errno syscall.Errno
+			if !errors.As(err, &errno) || errno != winErrorGenFailure || !l.canRecoverNow() {
+				return fmt.Errorf("guarded SET2 retry failed, stopping: %w", err)
+			}
+		} else if !l.canRecoverNow() {
+			return errors.New("guarded SET2 returned after diagnostic deadline headroom; no activation")
+		}
+		// A fresh GET1 after *every* retry is required, and no retry is made
+		// if readback is missing, busy, invalid or already advanced.
+		position = make([]byte, 9)
+		position[0] = 1
+		got, probeErr := l.Loader.GetFeatureReport(position)
+		if probeErr != nil || got != len(position) || !l.canRecoverNow() {
+			return fmt.Errorf("guarded SET2 position probe unavailable (length %d, error %v); no activation", got, probeErr)
+		}
+		fmt.Fprintf(l.log, "Main guarded GET_REPORT 1: report_id=%d offset=0x%05x busy=%d reserved=%x.\n", position[0], binary.LittleEndian.Uint32(position[1:5]), position[5], position[6:])
+		if err == nil {
+			if !exactDataCursor(position, l.acknowledged+n) {
+				return errors.New("guarded SET2 retry acknowledged but exact cursor advancement not proved; no activation")
+			}
+			l.acknowledged += n
+			fmt.Fprintln(l.log, "Main guarded retry acknowledged and cursor advanced exactly; full spare-slot readback still required.")
+			return nil
+		}
+		// Failed retry with unchanged valid cursor can permit one further
+		// bounded attempt at the top; advancement on ambiguous failure aborts.
+	}
+	return fmt.Errorf("guarded SET2 retry limit reached: %w", original)
+}
+
+func (l *stageDiagnosticLoader) canRecoverNow() bool {
+	dl, ok := l.ctx.Deadline()
+	return ok && l.ctx.Err() == nil && time.Until(dl) >= diagnosticMinRemaining
+}
+
+func exactDataCursor(p []byte, at int) bool {
+	return len(p) == 9 && p[0] == 2 && binary.LittleEndian.Uint32(p[1:5]) == uint32(at) && p[5] == 0 && p[6] == 0 && p[7] == 0 && p[8] == 0
 }
