@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"time"
 
 	"github.com/savely-krasovsky/flydigi-vader-5-pro-flasher/internal/firmware"
@@ -74,6 +75,15 @@ func getFeature(l Loader, id byte, size int) ([]byte, error) {
 // Stage fills the spare slot and compares it with the image. The loader does
 // not report erase and write errors, so only the readback can detect them.
 func Stage(ctx context.Context, l Loader, img *firmware.Image, log io.Writer) error {
+	// Diagnostic-only wrapper; other platforms, activation and restart retain
+	// the identical original sequence. No retries or cursor changes on failure.
+	if runtime.GOOS == "windows" {
+		l = &stageDiagnosticLoader{Loader: l, ctx: ctx, log: log, started: time.Now()}
+	}
+	return stage(ctx, l, img, log)
+}
+
+func stage(ctx context.Context, l Loader, img *firmware.Image, log io.Writer) error {
 	rewind := make([]byte, 9)
 	rewind[0] = 1
 
