@@ -92,6 +92,14 @@ func TestGuardedRecoveryPaths(t *testing.T) {
 		{"failed GET", map[int]scriptedFailure{4: genericFailure}, []scriptedProbe{{err: errors.New("no reply")}}, false, 4, 0, 1, false},
 		{"ACK but cursor unchanged", map[int]scriptedFailure{4: genericFailure}, []scriptedProbe{probe(60), probe(60)}, false, 5, 1, 2, false},
 		{"ACK but post probe wrong ID", map[int]scriptedFailure{4: genericFailure}, []scriptedProbe{probe(60), {id: 1, offset: 120, n: 9}}, false, 5, 1, 2, false},
+		{"initial GET transient recovered", map[int]scriptedFailure{4: genericFailure}, []scriptedProbe{{err: syscall.Errno(31)}, probe(60), probe(120)}, true, 7, 1, 3, false},
+		{"post GET transient recovered", map[int]scriptedFailure{4: genericFailure}, []scriptedProbe{probe(60), {err: syscall.Errno(31)}, probe(120)}, true, 7, 1, 3, false},
+		{"post GET two transient errors", map[int]scriptedFailure{4: genericFailure}, []scriptedProbe{probe(60), {err: syscall.Errno(31)}, {err: syscall.Errno(31)}, probe(120)}, true, 7, 1, 4, false},
+		{"post GET retry cap", map[int]scriptedFailure{4: genericFailure}, []scriptedProbe{probe(60), {err: syscall.Errno(31)}, {err: syscall.Errno(31)}, {err: syscall.Errno(31)}}, false, 5, 1, 4, false},
+		{"post GET transient followed by wrong cursor", map[int]scriptedFailure{4: genericFailure}, []scriptedProbe{probe(60), {err: syscall.Errno(31)}, probe(60)}, false, 5, 1, 3, false},
+		{"post GET disconnected no retry", map[int]scriptedFailure{4: genericFailure}, []scriptedProbe{probe(60), {err: syscall.Errno(1167)}}, false, 5, 1, 2, false},
+		{"post GET partial error no retry", map[int]scriptedFailure{4: genericFailure}, []scriptedProbe{probe(60), {id: 2, offset: 120, n: 8, err: syscall.Errno(31)}}, false, 5, 1, 2, false},
+		{"initial GET transient followed by advanced cursor", map[int]scriptedFailure{4: {err: syscall.Errno(31), apply: true}}, []scriptedProbe{{err: syscall.Errno(31)}, probe(120)}, false, 4, 0, 2, false},
 		{"ACK but post probe error", map[int]scriptedFailure{4: genericFailure}, []scriptedProbe{probe(60), {err: errors.New("lost")}}, false, 5, 1, 2, false},
 		{"non-generic retry error", map[int]scriptedFailure{4: genericFailure, 5: {err: syscall.Errno(1167)}}, []scriptedProbe{probe(60)}, false, 5, 1, 1, false},
 		{"initial invalid handle", map[int]scriptedFailure{4: {err: syscall.Errno(6)}}, nil, false, 4, 0, 0, false},
@@ -189,6 +197,37 @@ func TestGuardedRecoveryContextAndReadback(t *testing.T) {
 			}
 			if (wrap.retries > 0) != tc.wantRetry || len(l.Meta) != 0 || l.Resets != 0 {
 				t.Fatal(fmt.Sprintf("unexpected recovery %d", wrap.retries))
+			}
+		})
+	}
+}
+
+func TestCursorReadRetryScope(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		guarded bool
+		used    int
+		queries int
+	}{
+		{"ordinary remains single shot", false, 0, 1},
+		{"guarded one retry", true, 0, 2},
+		{"guarded stage budget exhausted", true, maxCursorReadRetriesPerStage, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			f := &recoveryFixture{probes: []scriptedProbe{{err: syscall.Errno(31)}, probe(60)}}
+			l := &stageDiagnosticLoader{Loader: f, ctx: ctx, log: io.Discard, allowRecovery: tc.guarded, cursorReadRetries: tc.used}
+			p, n, e := l.readCursor()
+			if f.probeCount != tc.queries || len(f.sent) != 0 {
+				t.Fatal("unexpected I/O", f.probeCount, len(f.sent))
+			}
+			if tc.queries == 2 {
+				if e != nil || n != 9 || !exactDataCursor(p, 60) || l.cursorReadRetries != tc.used+1 {
+					t.Fatal("valid response not accepted", e, n)
+				}
+			} else if e == nil || l.cursorReadRetries != tc.used {
+				t.Fatal("ordinary or exhausted path retried", e, l.cursorReadRetries)
 			}
 		})
 	}

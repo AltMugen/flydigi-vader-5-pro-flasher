@@ -20,18 +20,21 @@ const winErrorGenFailure syscall.Errno = 31
 // guard, not a guarantee of how long Windows takes to complete the request.
 const diagnosticMinRemaining = 5 * time.Second
 const (
-	maxRetriesPerPacket = 2
-	maxRetriesPerStage  = 32
+	maxRetriesPerPacket          = 2
+	maxRetriesPerStage           = 32
+	maxCursorReadRetriesPerProbe = 2
+	maxCursorReadRetriesPerStage = 16
 )
 
 type stageDiagnosticLoader struct {
 	Loader
-	ctx           context.Context
-	log           io.Writer
-	started       time.Time
-	acknowledged  int
-	allowRecovery bool
-	retries       int
+	ctx               context.Context
+	log               io.Writer
+	started           time.Time
+	acknowledged      int
+	allowRecovery     bool
+	retries           int
+	cursorReadRetries int
 }
 
 func (l *stageDiagnosticLoader) SendFeatureReport(report []byte) error {
@@ -57,15 +60,13 @@ func (l *stageDiagnosticLoader) SendFeatureReport(report []byte) error {
 	// The loader report 1 GET handler copies the transfer position/status
 	// without advancing the pointer (unlike GET_REPORT 2). The same already
 	// open handle is used; never enumerate/open another device, send SET or
-	// reset. Only attempt it once for generic failure with deadline headroom,
-	// not for an invalid/disconnected handle or timeout.
+	// reset. Ordinary diagnostics attempt it once; exact guarded recovery may retry
+	// only a failed read with deadline headroom, not a disconnected handle or timeout.
 	if len(report) != loaderReportSize || report[0] != 2 || !win32 || errno != winErrorGenFailure || l.ctx.Err() != nil || !hasDeadline || time.Until(deadline) < diagnosticMinRemaining {
 		fmt.Fprintln(l.log, "Main diagnostic: cursor probe skipped; no retry or activation.")
 		return err
 	}
-	position := make([]byte, 9)
-	position[0] = 1
-	n, probeErr := l.Loader.GetFeatureReport(position)
+	position, n, probeErr := l.readCursor()
 	if probeErr != nil || n != len(position) {
 		fmt.Fprintf(l.log, "Main diagnostic GET_REPORT 1 unavailable: size=%d error=%v; no retry or activation.\n", n, probeErr)
 		return err
@@ -111,9 +112,9 @@ func (l *stageDiagnosticLoader) recoverData(report, position []byte, original er
 		}
 		// A fresh GET1 after *every* retry is required, and no retry is made
 		// if readback is missing, busy, invalid or already advanced.
-		position = make([]byte, 9)
-		position[0] = 1
-		got, probeErr := l.Loader.GetFeatureReport(position)
+		var got int
+		var probeErr error
+		position, got, probeErr = l.readCursor()
 		if probeErr != nil || got != len(position) || !l.canRecoverNow() {
 			return fmt.Errorf("guarded SET2 position probe unavailable (length %d, error %v); no activation", got, probeErr)
 		}
@@ -130,6 +131,35 @@ func (l *stageDiagnosticLoader) recoverData(report, position []byte, original er
 		// bounded attempt at the top; advancement on ambiguous failure aborts.
 	}
 	return fmt.Errorf("guarded SET2 retry limit reached: %w", original)
+}
+
+// Retry only a read-only GET1 on ERROR_GEN_FAILURE with no returned bytes.
+// Keep ordinary diagnostics single-shot; on the guarded path each response
+// starts with a new zeroed buffer and must pass the original exact cursor
+// checks. No extra SET, reopen, seek, reset, or activation is allowed.
+func (l *stageDiagnosticLoader) readCursor() ([]byte, int, error) {
+	for attempt := 0; ; attempt++ {
+		position := make([]byte, 9)
+		position[0] = 1
+		n, err := l.GetFeatureReport(position)
+		var errno syscall.Errno
+		if err == nil || n != 0 || !l.allowRecovery || !errors.As(err, &errno) || errno != winErrorGenFailure || attempt >= maxCursorReadRetriesPerProbe || l.cursorReadRetries >= maxCursorReadRetriesPerStage || !l.canRecoverNow() {
+			return position, n, err
+		}
+		delay := time.Duration(10+15*attempt) * time.Millisecond
+		timer := time.NewTimer(delay)
+		select {
+		case <-l.ctx.Done():
+			timer.Stop()
+			return position, n, err
+		case <-timer.C:
+		}
+		if !l.canRecoverNow() {
+			return position, n, err
+		}
+		l.cursorReadRetries++
+		fmt.Fprintf(l.log, "Main guarded GET_REPORT 1 transient Win32=31, read-only retry %d/%d (session %d/%d) after %s.\n", attempt+1, maxCursorReadRetriesPerProbe, l.cursorReadRetries, maxCursorReadRetriesPerStage, delay)
+	}
 }
 
 func (l *stageDiagnosticLoader) canRecoverNow() bool {
