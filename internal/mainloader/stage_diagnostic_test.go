@@ -30,6 +30,7 @@ func (l *faultingLoader) SendFeatureReport(p []byte) error {
 	if l.writes == l.failAt {
 		return fmt.Errorf("HidD_SetFeature: %w", l.err)
 	}
+
 	return l.Loader.SendFeatureReport(p)
 }
 func (l *faultingLoader) GetFeatureReport(p []byte) (int, error) {
@@ -37,8 +38,10 @@ func (l *faultingLoader) GetFeatureReport(p []byte) (int, error) {
 		l.queries++
 		p[0] = 2 // factory firmware may leave the preceding report ID
 		binary.LittleEndian.PutUint32(p[1:5], l.probeOffset)
+
 		return l.probeN, l.probeErr
 	}
+
 	return l.Loader.GetFeatureReport(p)
 }
 
@@ -65,27 +68,36 @@ func TestMainStageDiagnosticNoRetry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := &faultingLoader{failAt: tc.failAt, err: tc.err, probeErr: tc.probeErr, probeN: tc.probeN, probeOffset: 120}
+
 			ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
 			defer cancel()
+
 			if tc.cancel {
 				cancel()
 			}
+
 			var log bytes.Buffer
+
 			wrap := &stageDiagnosticLoader{Loader: l, ctx: ctx, log: &log, started: time.Now()}
 			img := &firmware.Image{Target: firmware.Main, Data: make([]byte, 600)}
+
 			err := stage(ctx, wrap, img, &log)
 			if err == nil {
 				t.Fatal("failed SET treated as success")
 			}
+
 			if tc.deadline > 0 && (!errors.Is(err, tc.err) || l.writes != tc.failAt) {
 				t.Fatalf("err=%v writes=%d", err, l.writes)
 			}
+
 			if (l.queries == 1) != tc.wantQuery || l.queries > 1 || len(l.Meta) != 0 || l.Resets != 0 {
 				t.Fatalf("queries=%d meta=%x resets=%d", l.queries, l.Meta, l.Resets)
 			}
+
 			if !strings.Contains(log.String(), tc.expect) {
 				t.Fatalf("log=%s", log.String())
 			}
+
 			if tc.deadline > 0 && !strings.Contains(log.String(), "remaining=") {
 				t.Fatal("missing deadline evidence")
 			}
@@ -96,18 +108,23 @@ func TestMainStageDiagnosticNoRetry(t *testing.T) {
 func TestDiagnosticSuccessfulStageIdentical(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
+
 	a, b := new(testkit.Loader), new(testkit.Loader)
 	img := &firmware.Image{Target: firmware.Main, Data: make([]byte, 61)}
+
 	var outA, outB bytes.Buffer
 	if e := stage(ctx, a, img, &outA); e != nil {
 		t.Fatal(e)
 	}
+
 	if e := stage(ctx, &stageDiagnosticLoader{Loader: b, ctx: ctx, log: &outB, started: time.Now()}, img, &outB); e != nil {
 		t.Fatal(e)
 	}
+
 	if len(a.Writes) != len(b.Writes) || !bytes.Equal(a.Reads, b.Reads) || !bytes.Equal(a.Slot, b.Slot) || outA.String() != outB.String() {
 		t.Fatal("successful wire sequence changed")
 	}
+
 	for i := range a.Writes {
 		if !bytes.Equal(a.Writes[i], b.Writes[i]) {
 			t.Fatal("SET differs", i)

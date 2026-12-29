@@ -41,6 +41,7 @@ func (u *updater) programMain(ctx context.Context, s *device.Session, w mainload
 	if allowLegacyRecovery {
 		stage = mainloader.StageLegacy7154Preview5
 	}
+
 	if err := stage(ctx, l, img, u.out); err != nil {
 		return fmt.Errorf("%w: %w", errNotActivated, err)
 	}

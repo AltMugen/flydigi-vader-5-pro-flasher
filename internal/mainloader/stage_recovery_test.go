@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"syscall"
 	"testing"
@@ -44,25 +43,31 @@ func (l *recoveryFixture) SendFeatureReport(p []byte) error {
 				return e
 			}
 		}
+
 		return f.err
 	}
+
 	return l.Loader.SendFeatureReport(p)
 }
 func (l *recoveryFixture) GetFeatureReport(p []byte) (int, error) {
 	if p[0] != 1 {
 		return l.Loader.GetFeatureReport(p)
 	}
+
 	if l.probeCount >= len(l.probes) {
 		return 0, errors.New("unexpected cursor query")
 	}
+
 	q := l.probes[l.probeCount]
 	l.probeCount++
 	p[0] = q.id
 	binary.LittleEndian.PutUint32(p[1:5], q.offset)
 	p[5], p[6] = q.busy, q.reserved
+
 	if l.cancelAfterProbe != nil {
 		l.cancelAfterProbe()
 	}
+
 	return q.n, q.err
 }
 func probe(at uint32) scriptedProbe { return scriptedProbe{id: 2, offset: at, n: 9} }
@@ -107,24 +112,31 @@ func TestGuardedRecoveryPaths(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := &recoveryFixture{failures: tc.fails, probes: tc.probes}
+
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
+
 			if tc.cancel {
 				l.cancelAfterProbe = cancel
 			}
+
 			data := make([]byte, 121)
 			for i := range data {
 				data[i] = byte(i + 1)
 			}
+
 			img := &firmware.Image{Target: firmware.Main, Data: data}
 			wrap := &stageDiagnosticLoader{Loader: l, ctx: ctx, log: io.Discard, started: time.Now(), allowRecovery: true}
+
 			err := stage(ctx, wrap, img, io.Discard)
 			if (err == nil) != tc.ok || len(l.sent) != tc.writes || wrap.retries != tc.retries || l.probeCount != tc.queries {
 				t.Fatalf("err=%v writes=%d retries=%d queries=%d", err, len(l.sent), wrap.retries, l.probeCount)
 			}
+
 			if len(l.Meta) != 0 || l.Resets != 0 {
 				t.Fatal("stage activated or reset")
 			}
+
 			if tc.retries > 0 {
 				for i := 0; i < tc.retries; i++ {
 					if !bytes.Equal(l.sent[3], l.sent[4+i]) {
@@ -132,10 +144,12 @@ func TestGuardedRecoveryPaths(t *testing.T) {
 					}
 				}
 			}
+
 			if tc.ok {
 				if !bytes.Equal(l.Slot, data) || len(l.Reads) != 3 || !bytes.Equal(l.Reads, []byte{2, 2, 2}) {
 					t.Fatal("full exact readback not performed")
 				}
+
 				if len(l.Writes) != 6 {
 					t.Fatal("normal successful wire sequence changed", len(l.Writes))
 				}
@@ -148,27 +162,33 @@ func TestGuardedRecoveryGlobalCapAndTail(t *testing.T) {
 	// Simulate one transient failure for each packet, then successful retry.
 	n := maxRetriesPerStage + 1
 	data := bytes.Repeat([]byte{0x3a}, n*loaderChunk)
+
 	l := &recoveryFixture{failures: map[int]scriptedFailure{}}
 	for i := 0; i < n; i++ {
 		l.failures[3+i*2] = genericFailure
 		l.probes = append(l.probes, probe(uint32(i*loaderChunk)), probe(uint32((i+1)*loaderChunk)))
 	}
+
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
+
 	wrap := &stageDiagnosticLoader{Loader: l, ctx: ctx, log: io.Discard, started: time.Now(), allowRecovery: true}
 	if e := stage(ctx, wrap, &firmware.Image{Target: firmware.Main, Data: data}, io.Discard); e == nil {
 		t.Fatal("global cap ignored")
 	}
+
 	if wrap.retries != maxRetriesPerStage || len(l.sent) != 3+2*maxRetriesPerStage || len(l.Meta) != 0 || l.Resets != 0 {
 		t.Fatal("wrong global cap", wrap.retries, len(l.sent))
 	}
 	// Verify a short final report's exact length in both resend and advancement.
 	l = &recoveryFixture{failures: map[int]scriptedFailure{4: genericFailure}, probes: []scriptedProbe{probe(60), probe(61)}}
 	data = bytes.Repeat([]byte{0x5a}, 61)
+
 	wrap = &stageDiagnosticLoader{Loader: l, ctx: ctx, log: io.Discard, started: time.Now(), allowRecovery: true}
 	if e := stage(ctx, wrap, &firmware.Image{Target: firmware.Main, Data: data}, io.Discard); e != nil {
 		t.Fatal(e)
 	}
+
 	if !bytes.Equal(l.sent[3], l.sent[4]) || !bytes.Equal(l.Slot, data) || len(l.Reads) != 2 {
 		t.Fatal("tail incorrect")
 	}
@@ -189,14 +209,17 @@ func TestGuardedRecoveryContextAndReadback(t *testing.T) {
 			if tc.corrupt {
 				l.Corrupt = 80
 			}
+
 			ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
 			defer cancel()
+
 			wrap := &stageDiagnosticLoader{Loader: l, ctx: ctx, log: io.Discard, started: time.Now(), allowRecovery: true}
 			if e := stage(ctx, wrap, &firmware.Image{Target: firmware.Main, Data: make([]byte, 121)}, io.Discard); e == nil {
 				t.Fatal("unsafe successful stage")
 			}
+
 			if (wrap.retries > 0) != tc.wantRetry || len(l.Meta) != 0 || l.Resets != 0 {
-				t.Fatal(fmt.Sprintf("unexpected recovery %d", wrap.retries))
+				t.Fatalf("unexpected recovery %d", wrap.retries)
 			}
 		})
 	}
@@ -216,12 +239,15 @@ func TestCursorReadRetryScope(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
+
 			f := &recoveryFixture{probes: []scriptedProbe{{err: syscall.Errno(31)}, probe(60)}}
 			l := &stageDiagnosticLoader{Loader: f, ctx: ctx, log: io.Discard, allowRecovery: tc.guarded, cursorReadRetries: tc.used}
 			p, n, e := l.readCursor()
+
 			if f.probeCount != tc.queries || len(f.sent) != 0 {
 				t.Fatal("unexpected I/O", f.probeCount, len(f.sent))
 			}
+
 			if tc.queries == 2 {
 				if e != nil || n != 9 || !exactDataCursor(p, 60) || l.cursorReadRetries != tc.used+1 {
 					t.Fatal("valid response not accepted", e, n)
